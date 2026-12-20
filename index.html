@@ -111,6 +111,7 @@ h2{font-size:clamp(24px,3.4vw,34px);line-height:1.1;margin:4px 0 4px;text-wrap:b
 .autobar{position:sticky;top:8px;z-index:20;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:space-between;background:var(--surface);border:2px solid var(--brand);border-radius:var(--r);padding:12px 16px;margin-bottom:16px;box-shadow:0 10px 28px rgba(0,0,0,.14)}
 .autobar>div:first-child{flex:1 1 260px;font-size:14.5px}
 .ab-act{display:flex;gap:8px}
+.holrow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:var(--r);padding:10px 14px;margin:-12px 0 20px}
 .legend{display:flex;flex-wrap:wrap;gap:10px 22px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:14px 18px;margin-bottom:24px}
 .legend .it{display:inline-flex;align-items:center;gap:10px;font-size:14px;color:var(--ink2);white-space:nowrap}
 .rp-nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:16px}
@@ -307,10 +308,26 @@ const hkey = s => { const w = dow(s.date); return w === 6 && s.part === "pom" ? 
 const hrsOf = s => { const [a, b] = S.cfg.hours[hkey(s)]; const d = mins(b) - mins(a); return d > 0 ? d / 60 : 0; };
 const hLabel = k => { const [a, b] = S.cfg.hours[k]; return `${a.replace(/^0/, "")}–${b.replace(/^0/, "")}`; };
 const fmtH = h => (Math.round(h * 10) / 10).toLocaleString("it-IT") + " h";
+// Italian public holidays + Christmas/New Year's Eve + Rome patron saint (29 June)
+const FIXED_HOL = [["01-01", "Capodanno"], ["01-06", "Epifania"], ["04-25", "Festa della Liberazione"], ["05-01", "Festa del Lavoro"], ["06-02", "Festa della Repubblica"], ["06-29", "Santi Pietro e Paolo"], ["08-15", "Ferragosto"], ["11-01", "Ognissanti"], ["12-08", "Immacolata"], ["12-24", "Vigilia di Natale"], ["12-25", "Natale"], ["12-26", "Santo Stefano"], ["12-31", "Vigilia di Capodanno"]];
+function easter(y) {
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const mo = Math.floor((h + l - 7 * m + 114) / 31), da = ((h + l - 7 * m + 114) % 31) + 1;
+  return `${y}-${pad(mo)}-${pad(da)}`;
+}
+function holidays(from, to) {
+  const out = new Map();
+  for (let y = +from.slice(0, 4); y <= +to.slice(0, 4); y++) {
+    FIXED_HOL.forEach(([md, n]) => out.set(`${y}-${md}`, n));
+    const e = easter(y); out.set(e, "Pasqua"); out.set(add(e, 1), "Lunedì dell'Angelo");
+  }
+  return out;
+}
 function defaultCfg() {
   const t = today(), first = t.slice(0, 8) + "01";
   const end = dOf(first); end.setUTCMonth(end.getUTCMonth() + 6); end.setUTCDate(0);
-  return { from: first, to: isoOf(end), extras: [], excl: [], hours: defHours() };
+  return { from: first, to: isoOf(end), extras: [], excl: [], hours: defHours(), hol: true };
 }
 
 const S = { db: null, uid: null, me: null, ro: false, local: false, loaded: false, slow: false,
@@ -330,6 +347,7 @@ function cleanCfg(c) {
     from: isDate(c.from) ? c.from : d.from, to: isDate(c.to) ? c.to : d.to,
     extras: (Array.isArray(c.extras) ? c.extras : []).filter(x => x && isDate(x.date)).map(x => ({ date: x.date, parts: (Array.isArray(x.parts) ? x.parts : []).filter(p => PART[p]), label: String(x.label || "").slice(0, 60) })),
     excl: (Array.isArray(c.excl) ? c.excl : []).filter(x => x && isDate(x.date)).map(x => ({ date: x.date, part: PART[x.part] ? x.part : "", reason: String(x.reason || "").slice(0, 60) })),
+    hol: c.hol !== false,
     hours: Object.fromEntries(HKEYS.map(([k]) => { const v = c.hours && c.hours[k]; return [k, Array.isArray(v) && isHM(v[0]) && isHM(v[1]) && mins(v[1]) > mins(v[0]) ? [v[0], v[1]] : defHours()[k]]; }))
   };
 }
@@ -352,6 +370,13 @@ function buildSlots() {
       d = add(d, 1);
     }
   }
+  if (c.hol !== false) for (const [d, name] of holidays(rg.from, rg.to)) {
+    if (d < rg.from || d > rg.to) continue;
+    const day = days.get(d) || { parts: new Set(), label: "", extra: true };
+    day.parts.add("mat"); day.parts.add("pom"); day.label = name; day.hol = true;
+    if (![0, 6].includes(dow(d))) day.extra = true;
+    days.set(d, day);
+  }
   for (const x of c.extras.filter(e => e.date >= rg.from && e.date <= rg.to)) {
     const day = days.get(x.date) || { parts: new Set(), label: "", extra: true };
     x.parts.forEach(p => day.parts.add(p));
@@ -366,7 +391,7 @@ function buildSlots() {
   const slots = [];
   [...days.keys()].sort().forEach(date => {
     const day = days.get(date);
-    ["mat", "pom"].forEach(p => { if (day.parts.has(p)) slots.push({ key: date + "_" + p, date, part: p, label: day.label, extra: day.extra }); });
+    ["mat", "pom"].forEach(p => { if (day.parts.has(p)) slots.push({ key: date + "_" + p, date, part: p, label: day.label, extra: day.extra, hol: !!day.hol }); });
   });
   return slots;
 }
@@ -404,6 +429,16 @@ function cardTitle(c) {
 // Un weekend appartiene al mese della sua domenica (regola unica per tutte le viste)
 const recMonth = s => (dow(s.date) === 6 ? add(s.date, 1) : s.date).slice(0, 7);
 const cardMonth = c => recMonth({ date: c.first });
+// Holiday balance over the 12-month window (current month + 11)
+function holStats(slots, withProposal) {
+  // past holidays count only if someone was recorded there; unrecorded past ones are not held against anyone
+  const rg = range(), t = today(), hs = slots.filter(s => s.hol && s.date >= rg.cur && s.date <= rg.to && (s.date >= t || people(s.key).length || exts(s.key).length));
+  const by = Object.fromEntries(SIBS.map(n => [n, 0]));
+  let cov = 0;
+  hs.forEach(s => { const p = withProposal ? peopleV(s.key) : people(s.key); if (p.length || exts(s.key).length) cov++; p.forEach(x => by[x.who]++); });
+  return { slots: hs, n: hs.length, covered: cov, by, min: Math.floor(hs.length / SIBS.length) };
+}
+const holChips = (st) => SIBS.map(n => { const v = st.by[n], gap = st.min - v; return `<span class="sc p-${n} ${gap > 0 ? "no" : "ok"}">${esc(n)} <b>${v}/${st.min}</b>${gap > 0 ? ` · manca ${gap}` : " ✓"}</span>`; }).join("");
 function monthStats(slots, ym) {
   const ms = slots.filter(s => recMonth(s) === ym);
   const by = Object.fromEntries(SIBS.map(n => [n, 0]));
@@ -507,8 +542,9 @@ const peopleV = key => { const p = people(key); const w = S.prop && S.prop.get(k
 function planAuto() {
   const t = today(), rg = range(), slots = buildSlots().filter(s => s.date >= t && s.date <= rg.to);
   const monthCnt = {}, partCnt = Object.fromEntries(SIBS.map(n => [n, {}])), total = Object.fromEntries(SIBS.map(n => [n, 0])), lastAt = Object.fromEntries(SIBS.map(n => [n, ""]));
-  const weekKey = s => cardOf(s), inWeek = {};
+  const weekKey = s => cardOf(s), inWeek = {}, holCnt = Object.fromEntries(SIBS.map(n => [n, 0]));
   const addTo = (s, n) => {
+    if (s.hol) holCnt[n]++;
     const m = recMonth(s), hk = hkey(s), wk = weekKey(s);
     (monthCnt[m] = monthCnt[m] || Object.fromEntries(SIBS.map(x => [x, 0])))[n]++;
     partCnt[n][hk] = (partCnt[n][hk] || 0) + 1; total[n]++; if (s.date > lastAt[n]) lastAt[n] = s.date;
@@ -525,7 +561,7 @@ function planAuto() {
     const fresh = cand.filter(n => !(inWeek[wk] && inWeek[wk].has(n)));
     if (fresh.length) cand = fresh;
     const mc = monthCnt[m] || {};
-    cand.sort((a, b) => (mc[a] || 0) - (mc[b] || 0) || (partCnt[a][hk] || 0) - (partCnt[b][hk] || 0) || total[a] - total[b] || lastAt[a].localeCompare(lastAt[b]) || SIBS.indexOf(a) - SIBS.indexOf(b));
+    cand.sort((a, b) => (s.hol ? holCnt[a] - holCnt[b] : 0) || (mc[a] || 0) - (mc[b] || 0) || (partCnt[a][hk] || 0) - (partCnt[b][hk] || 0) || total[a] - total[b] || lastAt[a].localeCompare(lastAt[b]) || SIBS.indexOf(a) - SIBS.indexOf(b));
     plan.set(s.key, cand[0]); addTo(s, cand[0]);
   }
   return { plan, skipped };
@@ -601,6 +637,7 @@ function renderRecap(slots) {
   h += `<div class="rp-nav"><button class="btn sm" type="button" data-act="rp" data-v="-1" aria-label="Mese precedente">‹ Prima</button><button class="btn sm" type="button" data-act="rp" data-v="0">Oggi</button><button class="btn sm" type="button" data-act="rp" data-v="1" aria-label="Mese successivo">Dopo ›</button>${S.ro || S.prop ? "" : `<button class="btn sm pri" type="button" data-act="auto">Compila automaticamente</button>`}${S.ro || S.prop ? "" : `<span class="hint" style="color:var(--ink2);font-size:14px">${S.me ? `Tocca una casella per prenderti il turno, ${esc(S.me)}; ritocca un tuo turno per toglierti.` : "Scegli chi sei in alto a destra per prendere i turni da qui."}</span>`}</div>`;
   h += autoBar();
   h += `<div class="legend">${SIBS.map(n => `<span class="it">${pchip(n)}${tot[n].t} ${tot[n].t === 1 ? "turno" : "turni"} · ${fmtH(tot[n].h)}</span>`).join("")}${xt ? `<span class="it"><span class="pc x">Esterni</span>${xt} ${xt === 1 ? "turno" : "turni"} · ${fmtH(xh)}</span>` : ""}</div>`;
+  { const hst = holStats(slots, true); if (hst.n) h += `<div class="holrow"><span class="mst-l"><b>Festività</b> ${esc(monthName(range().cur.slice(0, 7)))} – ${esc(monthName(range().to.slice(0, 7)))}: ${hst.n} turni festivi ÷ 5 → soglia <b>${hst.min}</b>${hst.n - hst.covered ? ` · <span style="color:var(--warn);font-weight:700">${hst.n - hst.covered} scoperti</span>` : ""}</span>${holChips(hst)}</div>`; }
   h += `<div class="mjump" role="navigation" aria-label="Vai al mese">${ms.map(ym => `<button type="button" data-act="mj" data-v="${ym}">${esc(fmt(ym + "-01", { month: "short" }))}${ym.slice(5) === "01" || ym === ms[0] ? " " + ym.slice(2, 4) : ""}</button>`).join("")}</div>`;
   h += `<div class="months">${ms.map(ym => {
     let sun0 = ym + "-01"; while (dow(sun0) !== 0) sun0 = add(sun0, 1);
@@ -612,7 +649,7 @@ function renderRecap(slots) {
       if (d < rgx.from && sun < rgx.from) continue;
       const satSlots = ["mat", "pom"].map(p => byKey.get(d + "_" + p)).filter(Boolean);
       const satCell = satSlots.length > 1 ? satSlots.map(sl => `<span class="pl">${PART[sl.part]}</span>${cellHtml(sl)}`).join("") : cellHtml(byKey.get(d + "_pom"), exclOf(d, "pom") || (satSlots.length ? "" : exclOf(d, "pom")));
-      const lab = [...new Set([d, sun].flatMap(x => S.cfg.extras.filter(e => e.date === x && e.label).map(e => e.label)))].join(" · ");
+      const lab = [...new Set([d, sun].flatMap(x => slots.filter(e => e.date === x && e.label).map(e => e.label)))].join(" · ");
       const wk = d.slice(0, 7) === sun.slice(0, 7) ? `${fmt(d, { day: "numeric" })}–${fmt(sun, { day: "numeric", month: "short" })}` : `${fmt(d, { day: "numeric", month: "short" })}–${fmt(sun, { day: "numeric", month: "short" })}`;
       rows.push([d, `<tr><td><span class="wk">${esc(wk)}</span>${lab ? `<small class="sub">${esc(lab)}</small>` : ""}</td>
         <td data-l="Sab ${hLabel("sp")}"><div class="cell">${satCell}</div></td>
@@ -663,6 +700,10 @@ function renderStats(slots) {
     if (w === 6 && s.part === "pom") xt.sp++; else if (w === 0 && s.part === "mat") xt.dm++; else if (w === 0 && s.part === "pom") xt.dp++; else xt.ex++;
     xt.t++;
   }));
+  { const hst = holStats(slots, false);
+    if (hst.n) h += `<section class="panel"><h3>Festività</h3><p class="hint">${hst.n} turni festivi da ${esc(monthName(range().cur.slice(0, 7)))} a ${esc(monthName(range().to.slice(0, 7)))} ÷ 5 → soglia ${hst.min} a testa · coperti ${hst.covered} su ${hst.n}. Contano anche nella soglia del mese.</p>
+      <div class="mst">${holChips(hst)}</div>
+      <div class="scroll"><table><thead><tr><th>Data</th><th>Festività</th><th>Fascia</th><th>Chi c'è</th></tr></thead><tbody>${hst.slots.map(sl => { const p = people(sl.key), x = exts(sl.key); return `<tr><td class="n" style="text-align:left">${esc(fmt(sl.date, { weekday: "short", day: "numeric", month: "short" }))}</td><td>${esc(sl.label)}</td><td>${PART[sl.part]}</td><td>${p.length || x.length ? p.map(y => pchip(y.who)).join(" ") + x.map(y => ` <span class="pc x">${esc(y.name)}</span>`).join("") : `<span class="pc open">Scoperto</span>`}</td></tr>`; }).join("")}</tbody></table></div></section>`; }
   h += `<div class="two"><section class="panel"><h3>Totale del periodo</h3><p class="hint">${esc(fmt(range().from, { day: "numeric", month: "short", year: "numeric" }))} – ${esc(fmt(range().to, { day: "numeric", month: "short", year: "numeric" }))}, presenze per fascia</p>
     <div class="scroll"><table><thead><tr><th>Fratello</th><th class="n">Sab pom</th><th class="n">Dom mat</th><th class="n">Dom pom</th><th class="n">Extra</th><th class="n">Totale</th><th class="n">% sul totale</th></tr></thead><tbody>${SIBS.map(n => { const r = tot[n]; return `<tr><td><b>${n}</b></td><td class="n">${r.sp}</td><td class="n">${r.dm}</td><td class="n">${r.dp}</td><td class="n">${r.ex}</td><td class="n"><b>${r.t}</b></td><td class="n">${all ? Math.round(r.t / all * 100) : 0}%</td></tr>`; }).join("")}<tr><td><b>Esterni</b> <span class="badge">fuori quota</span></td><td class="n">${xt.sp}</td><td class="n">${xt.dm}</td><td class="n">${xt.dp}</td><td class="n">${xt.ex}</td><td class="n"><b>${xt.t}</b></td><td class="n">—</td></tr></tbody></table></div></section>`;
   h += `<section class="panel"><h3>Mese per mese</h3><p class="hint">Turni di ciascuno e turni rimasti scoperti</p><div class="scroll"><table><thead><tr><th>Mese</th>${SIBS.map(n => `<th class="n">${n.slice(0, 3)}</th>`).join("")}<th class="n">Est.</th><th class="n">Scoperti</th></tr></thead><tbody>${months.map(x => { const s = monthStats(slots, x); return `<tr><td>${esc(monthName(x))}</td>${SIBS.map(n => `<td class="n"${s.by[n] < s.min ? ` style="color:var(--warn);font-weight:700"` : ""}>${s.by[n]}</td>`).join("")}<td class="n">${s.ex}</td><td class="n">${s.n - s.covered}</td></tr>`; }).join("")}</tbody></table></div></section></div>`;
@@ -889,6 +930,7 @@ function settingsDialog() {
   };
   modal(`<h3>Calendario</h3><p class="ctx">I weekend si generano da soli. Aggiungi festivi e ponti come giorni extra, oppure escludi un giorno o una fascia.</p>
     <div class="note-bar" style="margin-bottom:6px">Periodo automatico: mese corrente più gli 11 successivi, fino al ${esc(fmt(range().to, { day: "numeric", month: "long", year: "numeric" }))}. I mesi passati restano consultabili.</div>
+    <label class="pick" style="margin:6px 0 4px"><input type="checkbox" id="holOn" ${c.hol !== false ? "checked" : ""} ${ro ? "disabled" : ""}>Festività automatiche (nazionali, Vigilie e patrono di Roma) con mattina e pomeriggio</label>
     <div class="sec">Orari delle fasce</div>
     <div class="hrs">${HKEYS.map(([k, l]) => `<div class="hr"><span>${l}</span><input class="in" type="time" id="h_${k}_0" value="${c.hours[k][0]}" aria-label="${l}, inizio" ${ro ? "disabled" : ""}><span aria-hidden="true">–</span><input class="in" type="time" id="h_${k}_1" value="${c.hours[k][1]}" aria-label="${l}, fine" ${ro ? "disabled" : ""}></div>`).join("")}</div>
     <div class="sec">Giorni extra (festivi, ponti)</div><ul class="list" id="exL"></ul>
@@ -922,7 +964,7 @@ function settingsDialog() {
         if (!isHM(a) || !isHM(b) || mins(b) <= mins(a)) return toast(`Controlla gli orari di ${l.toLowerCase()}.`, "err");
         c.hours[k] = [a, b];
       }
-      const rg = range(); c.from = rg.from; c.to = rg.to;
+      const rg = range(); c.from = rg.from; c.to = rg.to; c.hol = ov.querySelector("#holOn").checked;
       if (await saveCfg(cleanCfg(c))) { close(); toast("Calendario aggiornato.", "ok"); }
     };
   });
@@ -957,11 +999,11 @@ function sheet(rows, widths) {
 }
 function buildXlsx() {
   const slots = buildSlots(), months = [...new Set(slots.map(recMonth))].sort();
-  const cal = [["Data", "Giorno", "Fascia", "Fratelli", "Esterni", "N. presenti", "Note presenti", "Note del turno", "Non possono", "Stato"]];
-  slots.forEach(s => { const p = people(s.key), x = exts(s.key); cal.push([s.date, DOWS[dow(s.date)], PART[s.part], p.map(y => y.who).join(", "), x.map(y => `${y.name} (${KINDS[y.kind]})`).join(", "), p.length + x.length, [...p.filter(y => y.note).map(y => `${y.who}: ${y.note}`), ...x.filter(y => y.note).map(y => `${y.name}: ${y.note}`)].join(" | "), [...notesFor(cardOf(s)), ...notesFor(s.key)].filter(n => n.text).map(n => `${n.who}: ${n.text}`).join(" | "), [...unavail(s)].join(", "), p.length + x.length ? "Coperto" : "Scoperto"]); });
+  const cal = [["Data", "Giorno", "Festività", "Fascia", "Fratelli", "Esterni", "N. presenti", "Note presenti", "Note del turno", "Non possono", "Stato"]];
+  slots.forEach(s => { const p = people(s.key), x = exts(s.key); cal.push([s.date, DOWS[dow(s.date)], s.hol ? s.label : "", PART[s.part], p.map(y => y.who).join(", "), x.map(y => `${y.name} (${KINDS[y.kind]})`).join(", "), p.length + x.length, [...p.filter(y => y.note).map(y => `${y.who}: ${y.note}`), ...x.filter(y => y.note).map(y => `${y.name}: ${y.note}`)].join(" | "), [...notesFor(cardOf(s)), ...notesFor(s.key)].filter(n => n.text).map(n => `${n.who}: ${n.text}`).join(" | "), [...unavail(s)].join(", "), p.length + x.length ? "Coperto" : "Scoperto"]); });
   const q = [["Mese", "Turni nel mese", "Soglia minima", ...SIBS, "Esterni", "Scoperti"]];
   months.forEach(m => { const s = monthStats(slots, m); q.push([monthName(m), s.n, s.min, ...SIBS.map(n => s.by[n]), s.ex, s.n - s.covered]); });
-  const sheets = [["Calendario", sheet(cal, [12, 12, 12, 30, 30, 11, 40, 50, 20, 11])], ["Quote mensili", sheet(q, [18, 14, 13, ...SIBS.map(() => 10), 10, 10])]];
+  const sheets = [["Calendario", sheet(cal, [12, 12, 20, 12, 30, 30, 11, 40, 50, 20, 11])], ["Quote mensili", sheet(q, [18, 14, 13, ...SIBS.map(() => 10), 10, 10])]];
   const ct = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}</Types>`;
   const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
   const wb = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheets.map(([n], i) => `<sheet name="${xe(n)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`;
