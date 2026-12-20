@@ -308,8 +308,8 @@ const hkey = s => { const w = dow(s.date); return w === 6 && s.part === "pom" ? 
 const hrsOf = s => { const [a, b] = S.cfg.hours[hkey(s)]; const d = mins(b) - mins(a); return d > 0 ? d / 60 : 0; };
 const hLabel = k => { const [a, b] = S.cfg.hours[k]; return `${a.replace(/^0/, "")}–${b.replace(/^0/, "")}`; };
 const fmtH = h => (Math.round(h * 10) / 10).toLocaleString("it-IT") + " h";
-// Italian public holidays + Christmas/New Year's Eve + Rome patron saint (29 June)
-const FIXED_HOL = [["01-01", "Capodanno"], ["01-06", "Epifania"], ["04-25", "Festa della Liberazione"], ["05-01", "Festa del Lavoro"], ["06-02", "Festa della Repubblica"], ["06-29", "Santi Pietro e Paolo"], ["08-15", "Ferragosto"], ["11-01", "Ognissanti"], ["12-08", "Immacolata"], ["12-24", "Vigilia di Natale"], ["12-25", "Natale"], ["12-26", "Santo Stefano"], ["12-31", "Vigilia di Capodanno"]];
+// Italian public holidays + Rome patron saint (29 June)
+const FIXED_HOL = [["01-01", "Capodanno"], ["01-06", "Epifania"], ["04-25", "Festa della Liberazione"], ["05-01", "Festa del Lavoro"], ["06-02", "Festa della Repubblica"], ["06-29", "Santi Pietro e Paolo"], ["08-15", "Ferragosto"], ["11-01", "Ognissanti"], ["12-08", "Immacolata"], ["12-25", "Natale"], ["12-26", "Santo Stefano"]];
 function easter(y) {
   const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3);
   const h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
@@ -715,8 +715,14 @@ const docId = (key, who) => key + "_" + who;
 /* ---------- Dati (Supabase) ---------- */
 const isPerm = e => !!e && (e.code === "42501" || /row-level security|permission denied|JWT/i.test(e.message || ""));
 const permMsg = "Il tuo account non è autorizzato a modificare i turni.";
-async function dbUpsert(table, rows) { const { error } = await S.sb.from(table).upsert(rows); if (error) throw error; }
-async function dbDelete(table, id) { const { error } = await S.sb.from(table).delete().eq("id", id); if (error) throw error; }
+// Writes in flight are tracked so a reload that raced with them never overwrites fresh local changes
+let inflight = 0, writeSeq = 0;
+async function tracked(fn) {
+  inflight++; writeSeq++;
+  try { return await fn(); } finally { inflight--; writeSeq++; scheduleReload(600); }
+}
+async function dbUpsert(table, rows) { await tracked(async () => { const { error } = await S.sb.from(table).upsert(rows); if (error) throw error; }); }
+async function dbDelete(table, id) { await tracked(async () => { const { error } = await S.sb.from(table).delete().eq("id", id); if (error) throw error; }); }
 function onWriteError(e, msg) {
   if (isPerm(e)) { S.ro = true; toast(permMsg, "err", 7000); }
   else toast(msg || "Salvataggio non riuscito, riprova tra poco.", "err");
@@ -730,13 +736,17 @@ async function fetchAll(table) {
     out.push(...data); if (data.length < 1000) return out; from += 1000;
   }
 }
+const STALE = "stale";
 async function loadAll() {
+  const seq0 = writeSeq;
+  if (inflight) throw STALE;
   const [sg, ex, nt, cf] = await Promise.all([fetchAll("signups"), fetchAll("externals"), fetchAll("notes"),
     S.sb.from("config").select("data").eq("id", "main").maybeSingle().then(r => { if (r.error) throw r.error; return r.data; })]);
   const m = new Map();
   sg.forEach(v => { if (!isDate(v.date) || !PART[v.part] || !SIBS.includes(v.who)) return; const k = v.date + "_" + v.part; if (!m.has(k)) m.set(k, []); m.get(k).push({ who: v.who, note: typeof v.note === "string" ? v.note.slice(0, 140) : "" }); });
   const x = new Map();
   ex.forEach(v => { if (!isDate(v.date) || !PART[v.part] || typeof v.name !== "string" || !v.name.trim()) return; const k = v.date + "_" + v.part; if (!x.has(k)) x.set(k, []); x.get(k).push({ id: v.id, name: v.name.slice(0, 40), kind: KINDS[v.kind] ? v.kind : "altro", note: typeof v.note === "string" ? v.note.slice(0, 140) : "" }); });
+  if (inflight || writeSeq !== seq0) throw STALE; // a write happened meanwhile: keep local state, reload again later
   S.signups = m; S.ext = x;
   S.notes = nt.filter(v => typeof v.target === "string" && /^\d{4}-\d{2}-\d{2}(_(mat|pom))?$/.test(v.target) && SIBS.includes(v.who))
     .map(v => ({ id: v.id, target: v.target, who: v.who, text: typeof v.text === "string" ? v.text.slice(0, 200) : "", no: v.no === true, at: Number(v.at) || 0 }));
@@ -749,8 +759,11 @@ function scheduleReload(ms = 400) {
   reloadT = setTimeout(async () => {
     if (reloading) { reloadAgain = true; return; }
     reloading = true;
-    try { await loadAll(); S.slow = false; } catch (e) { S.slow = true; }
-    reloading = false; render();
+    let stale = false;
+    try { await loadAll(); S.slow = false; } catch (e) { if (e === STALE) stale = true; else S.slow = true; }
+    reloading = false;
+    if (stale) { scheduleReload(700); return; }
+    render();
     if (reloadAgain) { reloadAgain = false; scheduleReload(0); }
   }, ms);
 }
@@ -913,12 +926,13 @@ function othersDialog(key) {
       const pend = ov.querySelector("#xN").value.trim();
       if (pend) added.push({ id: newId(), name: pend, kind: ov.querySelector("#xK").value, note: ov.querySelector("#xT").value.trim() });
       const want = new Set([...ov.querySelectorAll("input.sib:checked")].map(i => i.value)); close();
-      for (const id of removed) await writeExt(key, id, null);
-      for (const x of added) await writeExt(key, x.id, x);
+      // all changes start together: each one shows on screen at once and is saved in parallel
+      const jobs = [...[...removed].map(id => writeExt(key, id, null)), ...added.map(x => writeExt(key, x.id, x))];
       for (const n of SIBS) {
-        if (want.has(n) && !here.has(n)) await writeSignup(key, n, "");
-        if (!want.has(n) && here.has(n)) await writeSignup(key, n, null);
+        if (want.has(n) && !here.has(n)) jobs.push(writeSignup(key, n, ""));
+        if (!want.has(n) && here.has(n)) jobs.push(writeSignup(key, n, null));
       }
+      await Promise.all(jobs);
     };
   });
 }
@@ -930,7 +944,7 @@ function settingsDialog() {
   };
   modal(`<h3>Calendario</h3><p class="ctx">I weekend si generano da soli. Aggiungi festivi e ponti come giorni extra, oppure escludi un giorno o una fascia.</p>
     <div class="note-bar" style="margin-bottom:6px">Periodo automatico: mese corrente più gli 11 successivi, fino al ${esc(fmt(range().to, { day: "numeric", month: "long", year: "numeric" }))}. I mesi passati restano consultabili.</div>
-    <label class="pick" style="margin:6px 0 4px"><input type="checkbox" id="holOn" ${c.hol !== false ? "checked" : ""} ${ro ? "disabled" : ""}>Festività automatiche (nazionali, Vigilie e patrono di Roma) con mattina e pomeriggio</label>
+    <label class="pick" style="margin:6px 0 4px"><input type="checkbox" id="holOn" ${c.hol !== false ? "checked" : ""} ${ro ? "disabled" : ""}>Festività automatiche (nazionali e patrono di Roma) con mattina e pomeriggio</label>
     <div class="sec">Orari delle fasce</div>
     <div class="hrs">${HKEYS.map(([k, l]) => `<div class="hr"><span>${l}</span><input class="in" type="time" id="h_${k}_0" value="${c.hours[k][0]}" aria-label="${l}, inizio" ${ro ? "disabled" : ""}><span aria-hidden="true">–</span><input class="in" type="time" id="h_${k}_1" value="${c.hours[k][1]}" aria-label="${l}, fine" ${ro ? "disabled" : ""}></div>`).join("")}</div>
     <div class="sec">Giorni extra (festivi, ponti)</div><ul class="list" id="exL"></ul>
@@ -1090,7 +1104,7 @@ function showDenied(email) {
   S.me = me.name; ls.set("turni.me", me.name);
   S.sb.auth.onAuthStateChange(ev => { if (ev === "SIGNED_OUT") location.reload(); });
   const timer = setTimeout(() => { if (!S.loaded) { S.slow = true; S.loaded = true; render(); } }, 10000);
-  try { await loadAll(); } catch (e) { S.slow = true; toast("Non riesco a leggere i dati: " + (e.message || "errore"), "err", 8000); }
+  try { await loadAll(); } catch (e) { if (e === STALE) { scheduleReload(500); } else { S.slow = true; } if (e !== STALE) toast("Non riesco a leggere i dati: " + (e.message || "errore"), "err", 8000); }
   clearTimeout(timer); S.loaded = true; render();
   S.sb.channel("turni-live").on("postgres_changes", { event: "*", schema: "public" }, () => scheduleReload()).subscribe();
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") scheduleReload(0); });
