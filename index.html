@@ -110,6 +110,7 @@ h2{font-size:clamp(24px,3.4vw,34px);line-height:1.1;margin:4px 0 4px;text-wrap:b
 .pc.prop{background:var(--pb);border:2px dashed var(--pc);box-shadow:none}
 .autobar{position:sticky;top:8px;z-index:20;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:space-between;background:var(--surface);border:2px solid var(--brand);border-radius:var(--r);padding:12px 16px;margin-bottom:16px;box-shadow:0 10px 28px rgba(0,0,0,.14)}
 .autobar>div:first-child{flex:1 1 260px;font-size:14.5px}
+.reblist{margin:6px 0 0;padding-left:18px;font-size:14px;max-height:180px;overflow:auto}
 .ab-act{display:flex;gap:8px}
 .holrow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;background:var(--surface);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:var(--r);padding:10px 14px;margin:-12px 0 20px}
 .legend{display:flex;flex-wrap:wrap;gap:10px 22px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:14px 18px;margin-bottom:24px}
@@ -498,7 +499,7 @@ function renderCal(slots, cards) {
   h += `<div class="filters"><div class="seg" role="group" aria-label="Filtro">${[["next", "12 mesi"], ["open", "Scoperti"], ["mine", "Miei"], ["all", "Tutti"]].map(([k, l]) => `<button type="button" data-act="fs" data-v="${k}" aria-pressed="${f.status === k}">${l}<span class="n">${cnt[k]}</span></button>`).join("")}</div>
     <select class="in" data-act="fm" aria-label="Mese"><option value="">Tutti i mesi</option>${months.map(m => `<option value="${m}" ${f.month === m ? "selected" : ""}>${esc(monthName(m))}${m < rg.cur.slice(0, 7) ? " (passato)" : ""}</option>`).join("")}</select>
     <select class="in" data-act="fw" aria-label="Fratello"><option value="">Tutti i fratelli</option>${SIBS.map(n => `<option ${f.who === n ? "selected" : ""}>${n}</option>`).join("")}</select>
-    <span class="grow"></span>${S.ro ? "" : `<button class="btn pri" type="button" data-act="auto">Compila automaticamente</button>`}<button class="btn" type="button" data-act="xlsx" id="xlsxBtn">Esporta Excel</button></div>`;
+    <span class="grow"></span>${S.ro ? "" : `<button class="btn pri" type="button" data-act="auto">Compila automaticamente</button><button class="btn" type="button" data-act="reb">Ribilancia</button>`}<button class="btn" type="button" data-act="xlsx" id="xlsxBtn">Esporta Excel</button></div>`;
   let list = cards;
   if (f.status === "next") list = twelve;
   if (f.status === "open") list = up.filter(c => c.slots.some(s => !covered(s.key)));
@@ -538,7 +539,78 @@ function renderSlot(s) {
 
 const ymAdd = (ym, n) => { const d = dOf(ym + "-01"); d.setUTCMonth(d.getUTCMonth() + n); return isoOf(d).slice(0, 7); };
 const pchip = n => `<span class="pc p-${n}">${esc(n)}</span>`;
-const peopleV = key => { const p = people(key); const w = S.prop && S.prop.get(key); return w ? [...p, { who: w, note: "", prop: true }] : p; };
+const peopleV = key => {
+  let p = people(key);
+  const r = S.reb && S.reb.find(m => m.key === key);
+  if (r) p = [...p.filter(y => y.who !== r.from), { who: r.to, note: "", prop: true }];
+  const w = S.prop && S.prop.get(key); return w ? [...p, { who: w, note: "", prop: true }] : p;
+};
+const previewing = () => !!(S.prop || S.reb);
+/* ---------- Rebalance: move future turns so totals and holidays even out ---------- */
+function planRebalance() {
+  const t = today(), rg = range(), all = buildSlots().filter(s => s.date >= rg.cur && s.date <= rg.to);
+  const cur = new Map(all.map(s => [s.key, people(s.key).map(p => p.who)]));
+  const holSet = new Set(holStats(all, false).slots.map(s => s.key));
+  const count = () => {
+    const tot = Object.fromEntries(SIBS.map(n => [n, 0])), hol = Object.fromEntries(SIBS.map(n => [n, 0])), mon = {};
+    for (const s of all) for (const n of cur.get(s.key)) {
+      tot[n]++; if (holSet.has(s.key)) hol[n]++;
+      const m = recMonth(s); (mon[m] = mon[m] || Object.fromEntries(SIBS.map(x => [x, 0])))[n]++;
+    }
+    return { tot, hol, mon };
+  };
+  const noteOn = (key, who) => (people(key).find(p => p.who === who) || {}).note;
+  const inCard = (s, n) => all.some(o => cardOf(o) === cardOf(s) && o.key !== s.key && cur.get(o.key).includes(n));
+  // a turn can move only if it is in the future, has a single sibling, no note from that sibling,
+  // and the receiver can take it (no "Non posso", not already in that weekend)
+  const movable = (s, from, to) => s.date > t && cur.get(s.key).length === 1 && cur.get(s.key)[0] === from && !noteOn(s.key, from) && !unavail(s).has(to) && !inCard(s, to);
+  const moves = [];
+  const step = (metric, useHol) => {
+    const c = count(), v = c[metric];
+    const donors = SIBS.slice().sort((a, b) => v[b] - v[a] || c.tot[b] - c.tot[a]);
+    const recvs = SIBS.slice().sort((a, b) => v[a] - v[b] || c.tot[a] - c.tot[b]);
+    for (const from of donors) for (const to of recvs) {
+      if (v[from] - v[to] < 2) continue;
+      const cand = all.filter(s => holSet.has(s.key) === useHol && movable(s, from, to));
+      if (!cand.length) continue;
+      cand.sort((a, b) => { const ma = c.mon[recMonth(a)] || {}, mb = c.mon[recMonth(b)] || {}; return ((mb[from] || 0) - (mb[to] || 0)) - ((ma[from] || 0) - (ma[to] || 0)) || b.date.localeCompare(a.date); });
+      const s = cand[0]; cur.set(s.key, [to]); moves.push({ key: s.key, from, to }); return true;
+    }
+    return false;
+  };
+  for (let i = 0; i < 60; i++) { if (!step("hol", true)) break; }
+  for (let i = 0; i < 60; i++) { if (!step("tot", false)) break; }
+  return moves;
+}
+function startRebalance() {
+  if (S.ro || previewing()) return;
+  const moves = planRebalance();
+  if (location.hash !== "#riepilogo" && location.hash !== "") location.hash = "riepilogo";
+  if (!moves.length) { render(); return toast("I turni sono già in equilibrio: niente da spostare.", "ok", 5000); }
+  S.reb = moves; S.rpStart = today().slice(0, 7); render(); window.scrollTo({ top: 0 });
+}
+async function applyRebalance() {
+  if (!S.reb || S.applying) return;
+  S.applying = true; render();
+  let fail = 0;
+  const jobs = S.reb.filter(m => people(m.key).some(p => p.who === m.from) && !people(m.key).some(p => p.who === m.to)).map(async m => {
+    const [date, part] = m.key.split("_");
+    setLocal(m.key, m.from, null); setLocal(m.key, m.to, "");
+    if (S.local || !S.sb) return;
+    try {
+      await dbUpsert("signups", { id: docId(m.key, m.to), date, part, who: m.to, note: "", by_email: S.uid || null, at: Date.now(), auto: true });
+      await dbDelete("signups", docId(m.key, m.from));
+    } catch (e) { fail++; if (isPerm(e)) S.ro = true; }
+  });
+  await Promise.all(jobs);
+  const n = S.reb.length; S.reb = null; S.applying = false; render();
+  toast(fail ? `${n - fail} spostamenti salvati, ${fail} non riusciti: riprova.` : `${n} ${n === 1 ? "turno spostato" : "turni spostati"}.`, fail ? "err" : "ok", 6000);
+}
+function rebBar() {
+  if (!S.reb) return "";
+  const list = S.reb.map(m => { const sl = findSlot(m.key); return `<li>${esc(sl ? slotLong(sl) : m.key)}${sl && sl.hol ? ` <span class="badge ex">${esc(sl.label)}</span>` : ""}: <b>${esc(m.from)}</b> → <b>${esc(m.to)}</b></li>`; }).join("");
+  return `<div class="autobar" role="region" aria-label="Proposta di ribilanciamento"><div><b>Ribilanciamento: ${S.reb.length} ${S.reb.length === 1 ? "spostamento" : "spostamenti"}</b> (solo turni futuri senza note). ${S.applying ? "Salvataggio…" : "Niente è salvato finché non confermi."}<ul class="reblist">${list}</ul></div><div class="ab-act"><button class="btn" type="button" data-act="rebno" ${S.applying ? "disabled" : ""}>Annulla</button><button class="btn pri" type="button" data-act="rebok" ${S.applying ? "disabled" : ""}>Conferma</button></div></div>`;
+}
 function planAuto() {
   const t = today(), rg = range(), slots = buildSlots().filter(s => s.date >= t && s.date <= rg.to);
   const monthCnt = {}, partCnt = Object.fromEntries(SIBS.map(n => [n, {}])), total = Object.fromEntries(SIBS.map(n => [n, 0])), lastAt = Object.fromEntries(SIBS.map(n => [n, ""]));
@@ -567,7 +639,7 @@ function planAuto() {
   return { plan, skipped };
 }
 function startAuto() {
-  if (S.ro) return;
+  if (S.ro || previewing()) return;
   const { plan, skipped } = planAuto();
   if (location.hash !== "#riepilogo" && location.hash !== "") location.hash = "riepilogo";
   if (!plan.size) { S.prop = null; render(); return toast(skipped.length ? `Nessuna proposta possibile: ${skipped.length} turni hanno tutti "Non posso".` : "Non ci sono turni scoperti da qui a fine periodo.", skipped.length ? "err" : "ok", 6000); }
@@ -599,9 +671,11 @@ function cellHtml(sl, exclReason) {
   if (!sl) return `<span class="pc none">Nessun turno</span>${exclReason ? `<small class="sub">${esc(exclReason)}</small>` : ""}`;
   const p = people(sl.key), x = exts(sl.key), pw = S.prop && S.prop.get(sl.key);
   if (pw) return `<span class="pc p-${pw} prop" title="Proposto">${esc(pw)}</span>`;
+  const rm = S.reb && S.reb.find(m => m.key === sl.key);
+  if (rm) return `<span class="pc p-${rm.to} prop" title="Proposto">${esc(rm.to)}</span><small class="sub" style="color:var(--ink2)">invece di ${esc(rm.from)}</small>`;
   const inner = !p.length && !x.length ? `<span class="pc open">Scoperto</span>`
     : p.map(y => `<span class="pc p-${y.who}${y.who === S.me ? " me" : ""}">${esc(y.who)}</span>`).join("") + x.map(y => `<span class="pc x">${esc(y.name)}</span>`).join("");
-  if (S.ro || S.prop) return inner;
+  if (S.ro || previewing()) return inner;
   const mine = S.me && p.some(y => y.who === S.me);
   const lbl = `${slotLong(sl)}: ${mine ? "tocca per toglierti" : !p.length && !x.length ? "scoperto, tocca per prenderlo" : "tocca per aggiungerti"}`;
   return `<button type="button" class="cb" data-act="rpcell" data-k="${esc(sl.key)}" aria-label="${esc(lbl)}" ${S.busy.has(sl.key) ? "disabled" : ""}>${inner}</button>`;
@@ -634,8 +708,8 @@ function renderRecap(slots) {
   });
   const uniqH = [...new Set(inRange.map(hrsOf))];
   let h = `<h2>Riepilogo turni</h2><p class="lead">${esc(monthName(ms[0]))} – ${esc(monthName(ms[ms.length - 1]))} · ${inRange.length} turni${uniqH.length === 1 ? ` da ${fmtH(uniqH[0]).replace(" h", " ore")}` : ` · ${fmtH(hrsAll)} in tutto`}${open ? ` · <b style="color:var(--warn)">${open} scoperti</b>` : ""}</p>${banners()}`;
-  h += `<div class="rp-nav"><button class="btn sm" type="button" data-act="rp" data-v="-1" aria-label="Mese precedente">‹ Prima</button><button class="btn sm" type="button" data-act="rp" data-v="0">Oggi</button><button class="btn sm" type="button" data-act="rp" data-v="1" aria-label="Mese successivo">Dopo ›</button>${S.ro || S.prop ? "" : `<button class="btn sm pri" type="button" data-act="auto">Compila automaticamente</button>`}${S.ro || S.prop ? "" : `<span class="hint" style="color:var(--ink2);font-size:14px">${S.me ? `Tocca una casella per prenderti il turno, ${esc(S.me)}; ritocca un tuo turno per toglierti.` : "Scegli chi sei in alto a destra per prendere i turni da qui."}</span>`}</div>`;
-  h += autoBar();
+  h += `<div class="rp-nav"><button class="btn sm" type="button" data-act="rp" data-v="-1" aria-label="Mese precedente">‹ Prima</button><button class="btn sm" type="button" data-act="rp" data-v="0">Oggi</button><button class="btn sm" type="button" data-act="rp" data-v="1" aria-label="Mese successivo">Dopo ›</button>${S.ro || previewing() ? "" : `<button class="btn sm pri" type="button" data-act="auto">Compila automaticamente</button><button class="btn sm" type="button" data-act="reb">Ribilancia</button>`}${S.ro || previewing() ? "" : `<span class="hint" style="color:var(--ink2);font-size:14px">${S.me ? `Tocca una casella per prenderti il turno, ${esc(S.me)}; ritocca un tuo turno per toglierti.` : "Scegli chi sei in alto a destra per prendere i turni da qui."}</span>`}</div>`;
+  h += autoBar() + rebBar();
   h += `<div class="legend">${SIBS.map(n => `<span class="it">${pchip(n)}${tot[n].t} ${tot[n].t === 1 ? "turno" : "turni"} · ${fmtH(tot[n].h)}</span>`).join("")}${xt ? `<span class="it"><span class="pc x">Esterni</span>${xt} ${xt === 1 ? "turno" : "turni"} · ${fmtH(xh)}</span>` : ""}</div>`;
   { const hst = holStats(slots, true); if (hst.n) h += `<div class="holrow"><span class="mst-l"><b>Festività</b> ${esc(monthName(range().cur.slice(0, 7)))} – ${esc(monthName(range().to.slice(0, 7)))}: ${hst.n} turni festivi ÷ 5 → soglia <b>${hst.min}</b>${hst.n - hst.covered ? ` · <span style="color:var(--warn);font-weight:700">${hst.n - hst.covered} scoperti</span>` : ""}</span>${holChips(hst)}</div>`; }
   h += `<div class="mjump" role="navigation" aria-label="Vai al mese">${ms.map(ym => `<button type="button" data-act="mj" data-v="${ym}">${esc(fmt(ym + "-01", { month: "short" }))}${ym.slice(5) === "01" || ym === ms[0] ? " " + ym.slice(2, 4) : ""}</button>`).join("")}</div>`;
@@ -1042,6 +1116,9 @@ document.addEventListener("click", e => {
   else if (a === "auto") startAuto();
   else if (a === "autono") { S.prop = null; render(); }
   else if (a === "autook") applyAuto();
+  else if (a === "reb") startRebalance();
+  else if (a === "rebno") { S.reb = null; render(); }
+  else if (a === "rebok") applyRebalance();
   else if (a === "mj") { const el = document.getElementById("rm-" + b.dataset.v); el && el.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" }); }
   else if (a === "rp") { S.rpStart = b.dataset.v === "0" ? today().slice(0, 7) : ymAdd(S.rpStart, +b.dataset.v); render(); }
   else if (a === "who") whoDialog();
@@ -1061,7 +1138,7 @@ document.addEventListener("change", e => {
 });
 $("#meBtn").onclick = accountDialog;
 $("#setBtn").onclick = settingsDialog;
-window.addEventListener("hashchange", () => { if (S.prop && !S.applying && location.hash && location.hash !== "#riepilogo") S.prop = null; render(); });
+window.addEventListener("hashchange", () => { if (previewing() && !S.applying && location.hash && location.hash !== "#riepilogo") { S.prop = null; S.reb = null; } render(); });
 document.addEventListener("toggle", e => { if (e.target.id === "sum") { S.sumOpen = e.target.open; ls.set("turni.sum", S.sumOpen ? "1" : "0"); } }, true);
 const skinSel = $("#skin");
 const applySkin = v => { if (!["tribuna", "exec", "casa"].includes(v)) v = "tribuna"; document.documentElement.dataset.skin = v; skinSel.value = v; };
